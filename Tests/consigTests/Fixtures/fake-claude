@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+# Stands in for `claude -p --output-format stream-json` in tests.
+# Gate calls (schema with "checkworthiness"): every NEW line "CLAIM:<text>" becomes a
+# claim; "REPEAT#<n>" in it sets repeat_of. Verify calls: verdict "false" if the claim
+# contains FALSE, else "true"; NOSOURCE cites a URL the search never returned.
+# FAKE_MODE: ok | nolaunch (exit 1 before init) | error (init, then is_error result).
+import json, os, re, sys, time
+
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_MODE", "ok")
+if "--version" in args:
+    print("fake 0.0"); sys.exit(0)
+prompt = sys.stdin.read()
+if mode == "nolaunch":
+    sys.exit(1)
+
+def emit(event):
+    sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n"); sys.stdout.flush()
+
+emit({"type": "system", "subtype": "init"})
+if mode == "error":
+    emit({"type": "result", "is_error": True, "result": "error", "total_cost_usd": 0}); sys.exit(1)
+
+schema = args[args.index("--json-schema") + 1] if "--json-schema" in args else ""
+if "checkworthiness" in schema:
+    time.sleep(float(os.environ.get("FAKE_GATE_SLEEP", "0")))
+    new = prompt.split("NEW lines:", 1)[1].split("</transcript-", 1)[0]
+    claims = []
+    for line in new.splitlines():
+        m = re.search(r"CLAIM:(.*)", line)
+        if not m: continue
+        text = m.group(1).strip()
+        item = {"claim": re.sub(r"REPEAT#\d+", "", text).strip(), "speaker": "them", "checkworthiness": 0.9}
+        r = re.search(r"REPEAT#(\d+)", text)
+        if r: item["repeat_of"] = int(r.group(1))
+        claims.append(item)
+    emit({"type": "result", "is_error": False, "result": "", "structured_output": {"claims": claims},
+          "total_cost_usd": 0.01})
+else:
+    time.sleep(float(os.environ.get("FAKE_VERIFY_SLEEP", "0")))
+    emit({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "WebSearch", "input": {"query": "q"}}]}})
+    emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1"}]},
+          "tool_use_result": {"results": [{"content": [{"url": "https://example.com/a", "title": "A"}]}]}})
+    claim = prompt
+    verdict = "false" if "FALSE" in claim else "true"
+    source = "https://made.up/x" if "NOSOURCE" in claim else "https://www.example.com/a/"
+    emit({"type": "result", "is_error": False, "result": "", "total_cost_usd": 0.05, "structured_output": {
+        "verdict": verdict, "summary": "s", "correction": "c" if verdict == "false" else "", "sources": [source]}})
