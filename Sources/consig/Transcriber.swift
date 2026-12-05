@@ -11,12 +11,21 @@ final class LiveTranscriber {
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
     private var converter: AVAudioConverter?
     private var resultsTask: Task<Void, Never>?
-    /// Wall-clock time of the first buffer: the analyzer's timeline starts there,
-    /// so a result's range maps back to when the words were actually spoken.
-    private let clock = NSLock()
+    /// Serializes feed() and finish(): the audio thread, a restarted capture and
+    /// the shutdown flush must never use the converter at the same time.
+    private let lock = NSLock()
+    private var finished = false
+    /// Wall-clock time of the analyzer's zero, so a result's range maps back to
+    /// when the words were actually spoken.
     private var origin: Date?
+    /// Host time (seconds) of the first buffer, for capture sources that have one.
+    private var originHost: Double?
+    /// Audio handed to the analyzer so far, in seconds of its timeline.
+    private var fedSeconds = 0.0
+    /// Converted buffers not yet taken by the analyzer (file mode backpressure).
+    private var pending = 0
 
-    init(speaker: Speaker, locale: Locale) async throws {
+    init(speaker: Speaker, locale: Locale, partials: Bool = false) async throws {
         // supportedLocale(equivalentTo:) can echo back a tag it does not support,
         // so check it against the real list.
         let available = await SpeechTranscriber.supportedLocales
@@ -30,7 +39,7 @@ final class LiveTranscriber {
         transcriber = SpeechTranscriber(
             locale: supported,
             transcriptionOptions: [],
-            reportingOptions: [],
+            reportingOptions: partials ? [.volatileResults] : [],
             attributeOptions: [])
         if await AssetInventory.status(forModules: [transcriber]) != .installed,
            let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
@@ -50,16 +59,23 @@ final class LiveTranscriber {
             throw ConsigError("no audio format available for the speech model")
         }
         targetFormat = format
-        analyzer = SpeechAnalyzer(modules: [transcriber])
+        // Keep the model loaded between the two sources and across restarts.
+        analyzer = SpeechAnalyzer(modules: [transcriber],
+                                  options: .init(priority: .userInitiated, modelRetention: .processLifetime))
         (input, continuation) = AsyncStream<AnalyzerInput>.makeStream()
     }
 
-    func start(onFinal: @escaping @Sendable (String, Date) -> Void) async throws {
+    func start(onFinal: @escaping @Sendable (String, Date) -> Void,
+               onPartial: (@Sendable (String) -> Void)? = nil) async throws {
         let results = transcriber.results
         resultsTask = Task { [weak self] in
             do {
                 for try await result in results {
                     let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard result.isFinal else {
+                        if !text.isEmpty { onPartial?(text) }
+                        continue
+                    }
                     guard !text.isEmpty else { continue }
                     let origin = self?.originDate() ?? Date()
                     let offset = result.range.start.seconds
@@ -70,42 +86,94 @@ final class LiveTranscriber {
             }
         }
         try await analyzer.prepareToAnalyze(in: targetFormat)
-        try await analyzer.start(inputSequence: input)
+        let counter = PendingCounter { [weak self] in self?.taken() }
+        let counted = input.map { item -> AnalyzerInput in
+            counter.taken()
+            return item
+        }
+        try await analyzer.start(inputSequence: counted)
     }
 
     /// Called from the audio thread. The buffer may be backed by memory that is
     /// only valid during the callback, so it is converted (copied) right here.
-    func feed(_ buffer: AVAudioPCMBuffer) {
-        clock.lock()
+    ///
+    /// `hostTime` is when the buffer was captured. Capture stops delivering
+    /// while a device restarts or (for a tap) while nothing plays; without it
+    /// the analyzer would treat the next buffer as following straight on, and
+    /// every later line would be stamped too early. With it, a jump in host
+    /// time is passed on as the buffer's start time.
+    func feed(_ buffer: AVAudioPCMBuffer, hostTime: UInt64? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return }
+        var startTime: CMTime?
+        if let hostTime, hostTime > 0 {
+            let host = AVAudioTime.seconds(forHostTime: hostTime)
+            if let originHost {
+                let at = host - originHost
+                if at - fedSeconds > 0.25 {
+                    startTime = CMTime(seconds: at, preferredTimescale: 48_000)
+                    fedSeconds = at
+                }
+            } else {
+                originHost = host
+                let age = AVAudioTime.seconds(forHostTime: mach_absolute_time()) - host
+                origin = Date().addingTimeInterval(-max(0, age))
+            }
+        }
         if origin == nil { origin = Date() }
-        clock.unlock()
         guard let converted = convert(buffer) else { return }
-        continuation.yield(AnalyzerInput(buffer: converted))
+        fedSeconds += Double(converted.frameLength) / targetFormat.sampleRate
+        pending += 1
+        continuation.yield(AnalyzerInput(buffer: converted, bufferStartTime: startTime))
+    }
+
+    private func taken() {
+        lock.lock(); defer { lock.unlock() }
+        pending -= 1
+    }
+
+    /// For sources that can produce audio faster than real time (files): waits
+    /// until the analyzer has caught up, so a long recording is not held in memory.
+    func waitForRoom(maxPending: Int = 32) async {
+        while true {
+            let backlog = lock.withLock { pending }
+            if backlog <= maxPending { return }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     private func originDate() -> Date? {
-        clock.lock()
-        defer { clock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return origin
     }
 
     func finish() async {
-        // Flush what the sample-rate converter still holds (~100 ms of audio).
-        if let converter, let tail = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 8192) {
-            var error: NSError?
-            let status = converter.convert(to: tail, error: &error) { _, inputStatus in
-                inputStatus.pointee = .endOfStream
-                return nil
-            }
-            if status != .error, tail.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: tail)) }
-        }
-        continuation.finish()
+        lock.withLock { flush() }
         do {
             try await analyzer.finalizeAndFinishThroughEndOfInput()
         } catch {
             log("finalize error: \(error)")
         }
         await resultsTask?.value
+    }
+
+    /// Under the lock: no feed() can run between the converter flush and the end of input.
+    private func flush() {
+        if !finished {
+            finished = true
+            // Flush what the sample-rate converter still holds (~100 ms of audio).
+            if let converter, let tail = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 8192) {
+                var error: NSError?
+                let status = converter.convert(to: tail, error: &error) { _, inputStatus in
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                if status != .error, tail.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: tail)) }
+            }
+            continuation.finish()
+        }
     }
 
     private func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
@@ -132,4 +200,10 @@ final class LiveTranscriber {
         guard status != .error, out.frameLength > 0 else { return nil }
         return out
     }
+}
+
+/// Lets the analyzer's input sequence report each buffer it takes.
+private final class PendingCounter: @unchecked Sendable {
+    let taken: () -> Void
+    init(_ taken: @escaping () -> Void) { self.taken = taken }
 }

@@ -47,11 +47,13 @@ enum Responsibility {
         let argv: [UnsafeMutablePointer<CChar>?] = CommandLine.arguments.map { strdup($0) } + [nil]
         var env = ProcessInfo.processInfo.environment
         env[marker] = "1"
+        // Never carry library injection into the process that holds the grants.
+        for key in env.keys where key.hasPrefix("DYLD_") { env[key] = nil }
         let envp: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
 
-        // The child shares our process group, so the terminal's Ctrl-C reaches it
-        // directly; the parent ignores it and only waits. SIGTERM / SIGHUP sent to
-        // the parent alone (kill <pid>, a closed terminal) are passed on.
+        // The parent only waits and passes signals on, so `kill -INT <pid>` from a
+        // script works too. The terminal's Ctrl-C reaches both (same process
+        // group); the child treats the two copies as one stop request.
         signal(SIGINT, SIG_IGN)
         var pid: pid_t = 0
         let status = posix_spawn(&pid, path, nil, &attr, argv, envp)
@@ -60,7 +62,7 @@ enum Responsibility {
             return
         }
         Responsibility.child = pid
-        for sig in [SIGTERM, SIGHUP] {
+        for sig in [SIGINT, SIGTERM, SIGHUP] {
             signal(sig) { received in
                 if Responsibility.child > 0 { kill(Responsibility.child, received) }
             }

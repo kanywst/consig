@@ -9,11 +9,13 @@ let infoPlist = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("Support/Info.plist").path
 
 let package = Package(
-    name: "consigliere",
+    name: "consig",
     platforms: [.macOS(.v26)],
     targets: [
+        .target(name: "ObjCGuard", path: "Sources/ObjCGuard"),
         .executableTarget(
             name: "consig",
+            dependencies: ["ObjCGuard"],
             path: "Sources/consig",
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
@@ -24,6 +26,13 @@ let package = Package(
                     "-Xlinker", infoPlist,
                 ])
             ]
-        )
+        ),
+        .testTarget(
+            name: "consigTests",
+            dependencies: ["consig"],
+            path: "Tests/consigTests",
+            resources: [.copy("Fixtures")],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )
