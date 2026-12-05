@@ -58,7 +58,9 @@ struct Config {
             return v
         }
         func number(_ flag: String) throws -> Double {
-            guard let n = Double(try value(flag)), n >= 0 else { throw ConsigError("\(flag) needs a number") }
+            guard let n = Double(try value(flag)), n.isFinite, n >= 0, n <= 1_000_000 else {
+                throw ConsigError("\(flag) needs a number")
+            }
             return n
         }
         while let arg = it.next() {
@@ -68,7 +70,7 @@ struct Config {
             case "--model": factcheck.verifyModel = try value(arg)
             case "--gate-model": factcheck.gateModel = try value(arg)
             case "--threshold": factcheck.threshold = min(1, try number(arg))
-            case "--parallel": factcheck.parallel = max(1, Int(try number(arg)))
+            case "--parallel": factcheck.parallel = min(16, max(1, Int(try number(arg))))
             case "--budget": factcheck.budgetUSD = try number(arg)
             case "--context":
                 let path = try value(arg)
@@ -169,6 +171,8 @@ struct Consig {
         guard let path = config.positional.first else { throw ConsigError("file needs an audio path") }
         let audio = try AVAudioFile(forReading: URL(fileURLWithPath: path))
         let title = config.title ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        var config = config
+        config.factcheck.offline = true
         let session = try await Session(config: config, title: title)
         let transcriber = try await session.addTranscriber(.them)
         let format = audio.processingFormat
@@ -189,6 +193,8 @@ struct Consig {
             return Utterance(at: entry.at, speaker: speaker, text: entry.text)
         }
         let title = config.title ?? "replay-" + source.deletingPathExtension().lastPathComponent
+        var config = config
+        config.factcheck.offline = true
         let session = try await Session(config: config, title: title)
         for utterance in utterances {
             // Re-stamp with now so the stale-claim cutoff measures processing time.
@@ -311,11 +317,13 @@ final class Session: @unchecked Sendable {
         case _ where line.hasPrefix("?"):
             await ask(String(line.dropFirst()).trimmingCharacters(in: .whitespaces), checker: checker)
         case "recap":
-            let minutes = words.count > 1 ? Double(words[1]) ?? 5 : 5
+            let asked = words.count > 1 ? Double(words[1]) ?? 5 : 5
+            let minutes = asked.isFinite ? min(240, max(1, asked)) : 5
+            guard let cap = await checker.reserve(0.1) else { return Terminal.plain("budget used up (--budget)") }
             let transcript = await checker.recent(seconds: minutes * 60)
             Terminal.plain("\(Terminal.dim)recapping the last \(Int(minutes)) min...\(Terminal.reset)")
-            let (text, cost) = await Assistant.recap(transcript: transcript, options: config.factcheck)
-            await checker.addCost(cost)
+            let (text, cost) = await Assistant.recap(transcript: transcript, options: config.factcheck, cap: cap)
+            await checker.settle(reserved: cap, spent: cost)
             Terminal.answer("recap", text)
             log.write(.init(at: Date(), kind: .recap, text: text, costUSD: cost))
         case "wrong", "right":
@@ -333,12 +341,14 @@ final class Session: @unchecked Sendable {
     }
 
     private func ask(_ question: String, checker: Factchecker) async {
+        guard let cap = await checker.reserve(Verifier.maxCostPerClaim) else {
+            return Terminal.plain("budget used up (--budget)")
+        }
         let transcript = await checker.recent(seconds: 300)
         log.write(.init(at: Date(), kind: .ask, text: question))
         Terminal.plain("\(Terminal.dim)asking: \(question)\(Terminal.reset)")
-        let (answer, cost) = await Assistant.ask(question, transcript: transcript, options: config.factcheck,
-                                                 budget: await checker.budgetLeft)
-        await checker.addCost(cost)
+        let (answer, cost) = await Assistant.ask(question, transcript: transcript, options: config.factcheck, cap: cap)
+        await checker.settle(reserved: cap, spent: cost)
         Terminal.answer("answer", answer)
         log.write(.init(at: Date(), kind: .answer, text: answer, costUSD: cost))
     }
@@ -349,7 +359,7 @@ final class Session: @unchecked Sendable {
         await forwarder?.value
         if let checker {
             if await !checker.idle() { consig.log("waiting for the last checks... (Ctrl-C again to skip)") }
-            let deadline = Date().addingTimeInterval(180)
+            let deadline = Date().addingTimeInterval(config.factcheck.offline ? 3600 : 180)
             while await !checker.idle(), Date() < deadline {
                 try? await Task.sleep(for: .milliseconds(250))
             }

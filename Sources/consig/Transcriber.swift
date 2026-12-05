@@ -37,8 +37,10 @@ final class LiveTranscriber {
             log("downloading speech model for \(supported.identifier)...")
             try await request.downloadAndInstall()
             // downloadAndInstall can return once the download is only queued.
-            for _ in 0..<600 where await AssetInventory.status(forModules: [transcriber]) != .installed {
+            var waited = 0
+            while waited < 600, await AssetInventory.status(forModules: [transcriber]) != .installed {
                 try await Task.sleep(for: .milliseconds(500))
+                waited += 1
             }
             guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
                 throw ConsigError("speech model for \(supported.identifier) did not finish installing")

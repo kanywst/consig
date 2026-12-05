@@ -67,7 +67,11 @@ final class SystemAudioCapture {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
+    /// Control work (build, teardown, listeners). The IOProc runs on its own
+    /// queue: AudioDeviceStop waits for the IO thread, which dispatches
+    /// synchronously, so stopping from the IOProc's queue can deadlock.
     private let queue = DispatchQueue(label: "consigliere.system-audio", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "consigliere.system-audio.io", qos: .userInteractive)
     private var onBuffer: ((AVAudioPCMBuffer) -> Void)?
     private var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var stopped = false
@@ -78,7 +82,7 @@ final class SystemAudioCapture {
         try queue.sync {
             try build()
             listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyServiceRestarted, "coreaudiod restarted")
-            listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultSystemOutputDevice,
+            listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice,
                    "output device changed")
         }
     }
@@ -129,7 +133,7 @@ final class SystemAudioCapture {
 
         let expectedBuffers = format.isInterleaved ? 1 : Int(format.channelCount)
         let onBuffer = self.onBuffer
-        try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) { [weak self] _, inputData, _, _, _ in
+        try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, ioQueue) { [weak self] _, inputData, _, _, _ in
             guard let buffer = Self.tapBuffer(inputData, format: format, expectedBuffers: expectedBuffers) else {
                 self?.warnBadLayout(inputData.pointee.mNumberBuffers)
                 return
@@ -185,14 +189,20 @@ final class SystemAudioCapture {
         guard !stopped else { return }
         log("\(reason), rebuilding the system audio tap")
         teardown()
-        // coreaudiod may need a moment after a restart or a device switch.
-        for attempt in 1...10 {
-            do {
-                try build()
-                return
-            } catch {
-                if attempt == 10 { log("system audio tap could not be rebuilt: \(error)") }
-                Thread.sleep(forTimeInterval: attempt == 1 ? 0.25 : 1)
+        attemptBuild(1)
+    }
+
+    /// coreaudiod may need a moment after a restart or a device switch. Retries
+    /// are scheduled rather than slept, so stop() is never kept waiting.
+    private func attemptBuild(_ attempt: Int) {
+        guard !stopped else { return }
+        do {
+            try build()
+        } catch {
+            teardown()  // a half-built tap or aggregate must not leak
+            guard attempt < 10 else { return log("system audio tap could not be rebuilt: \(error)") }
+            queue.asyncAfter(deadline: .now() + (attempt == 1 ? 0.25 : 1)) { [weak self] in
+                self?.attemptBuild(attempt + 1)
             }
         }
     }

@@ -29,6 +29,9 @@ struct Finding: Codable, Sendable {
     let correction: String
     let sources: [String]
     let costUSD: Double
+    /// The check itself failed (error, timeout, budget cap), as opposed to a
+    /// verdict of unverifiable. Failed claims may be checked again later.
+    var failed = false
 }
 
 struct FactcheckOptions {
@@ -38,6 +41,11 @@ struct FactcheckOptions {
     var parallel = 2
     var budgetUSD = 3.0
     var maxAge: TimeInterval = 90
+    var maxQueue = 8
+    /// Recordings and replays: nothing goes stale and nothing is dropped.
+    var offline = false
+    /// Most lines sent to one triage call; the rest wait for the next one.
+    var gateBatch = 25
     var replyLanguage = "Japanese"
     var context: String?
 }
@@ -128,7 +136,9 @@ enum Verifier {
         """
     }
 
-    static func check(_ claim: Claim, options: FactcheckOptions, remainingBudget: Double,
+    static let maxCostPerClaim = 0.5
+
+    static func check(_ claim: Claim, options: FactcheckOptions, cap: Double,
                       onActivity: @escaping @Sendable (String) -> Void) async -> Finding {
         let call = ClaudeCall(
             model: options.verifyModel,
@@ -136,13 +146,12 @@ enum Verifier {
             prompt: "Claim: \(claim.text)",
             tools: ["WebSearch", "WebFetch"],
             schema: schema,
-            maxBudgetUSD: max(0.05, min(0.5, remainingBudget)),
+            maxBudgetUSD: cap,
             timeout: 90)
-        guard let result = try? await call.run(onActivity: onActivity), !result.isError,
-              let output = result.structured
-        else {
+        let result = try? await call.run(onActivity: onActivity)
+        guard let result, !result.isError, let output = result.structured else {
             return Finding(claimID: claim.id, verdict: .unverifiable, summary: "check failed", correction: "",
-                           sources: [], costUSD: 0)
+                           sources: [], costUSD: result?.costUSD ?? cap, failed: true)
         }
         return ground(claimID: claim.id, output: output, groundedURLs: result.groundedURLs, cost: result.costUSD)
     }
@@ -172,7 +181,8 @@ struct ClaimMatcher {
     var threshold = 0.6
 
     static func bigrams(_ s: String) -> Set<String> {
-        let chars = Array(s.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation })
+        let half = s.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? s
+        let chars = Array(half.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation })
         guard chars.count > 1 else { return Set(chars.map(String.init)) }
         return Set((0..<chars.count - 1).map { String(chars[$0...$0 + 1]) })
     }
@@ -183,8 +193,28 @@ struct ClaimMatcher {
         return Double(x.intersection(y).count) / Double(x.union(y).count)
     }
 
+    /// Numbers decide most claims, so two claims only match when they contain
+    /// the same numbers (333m vs 334m, 1600 vs 1700 are different claims).
+    static func numbers(_ s: String) -> [String] {
+        let half = s.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? s
+        let kanji: Set<Character> = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "百", "千", "万", "億", "兆"]
+        var tokens: [String] = [], current = "", kind = 0  // 1 digits, 2 kanji numerals
+        for ch in half {
+            let k = ch.isASCII && ch.isNumber ? 1 : (kanji.contains(ch) ? 2 : (ch == "." || ch == "," ? -1 : 0))
+            if k == -1, kind == 1 { if ch == "." { current.append(ch) }; continue }
+            if k > 0, k == kind { current.append(ch); continue }
+            if !current.isEmpty { tokens.append(current) }
+            current = k > 0 ? String(ch) : ""
+            kind = max(k, 0)
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
     func match(_ text: String, in claims: [Claim]) -> Claim? {
-        claims.map { ($0, similarity(text, $0.text)) }
+        let wanted = Self.numbers(text)
+        return claims.filter { Self.numbers($0.text) == wanted }
+            .map { ($0, similarity(text, $0.text)) }
             .filter { $0.1 >= threshold }
             .max { $0.1 < $1.1 }?.0
     }
@@ -208,7 +238,6 @@ actor Factchecker {
     private let options: FactcheckOptions
     private let events: Events
     private let matcher = ClaimMatcher()
-    private let maxQueue = 8
 
     private var transcript: [Utterance] = []
     private var unseen: [Utterance] = []
@@ -219,14 +248,27 @@ actor Factchecker {
     private var verifying = 0
     private var nextID = 1
     private(set) var spentUSD = 0.0
+    /// Caps of the calls still running: counted against the budget until they report.
+    private var reservedUSD = 0.0
     private var budgetWarned = false
+    private static let gateCap = 0.05
 
     init(options: FactcheckOptions, events: Events) {
         self.options = options
         self.events = events
     }
 
-    var budgetLeft: Double { options.budgetUSD - spentUSD }
+    var budgetLeft: Double { options.budgetUSD - spentUSD - reservedUSD }
+
+    /// Claims that count as already handled: verified, queued or being verified.
+    /// Dropped and failed ones do not, so they can come up again.
+    private var settledClaims: [Claim] {
+        claims.filter { claim in
+            if let finding = findings[claim.id] { return !finding.failed }
+            return queue.contains { $0.id == claim.id } || inFlight.contains(claim.id)
+        }
+    }
+    private var inFlight: Set<Int> = []
 
     func add(_ utterance: Utterance) {
         transcript.append(utterance)
@@ -244,26 +286,49 @@ actor Factchecker {
 
     func addCost(_ usd: Double) { spentUSD += usd }
 
+    /// Reserves up to `cap` for an on-demand call (ask / recap); nil when out of budget.
+    func reserve(_ cap: Double) -> Double? {
+        let amount = min(cap, budgetLeft)
+        guard amount >= 0.01 else { return nil }
+        reservedUSD += amount
+        return amount
+    }
+
+    func settle(reserved: Double, spent: Double) {
+        reservedUSD -= reserved
+        spentUSD += spent
+    }
+
     /// Waits until every line has been triaged and every queued claim verified.
     func idle() -> Bool {
         guard !gateRunning, verifying == 0 else { return false }
-        return budgetLeft <= 0 || (unseen.isEmpty && queue.isEmpty)
+        if !unseen.isEmpty || !queue.isEmpty { budgetExhaustedIfStuck() }
+        return unseen.isEmpty && queue.isEmpty
+    }
+
+    private func budgetExhaustedIfStuck() {
+        runGateIfIdle()
+        startVerifications()
     }
 
     private func runGateIfIdle() {
         guard !gateRunning, !unseen.isEmpty else { return }
-        guard budgetLeft > 0 else { return warnBudget() }
+        guard budgetLeft >= Self.gateCap else { return budgetExhausted() }
         gateRunning = true
+        reservedUSD += Self.gateCap
         // Two transcribers finalize independently; put lines back in spoken order.
-        let new = unseen.sorted { $0.at < $1.at }
-        unseen.removeAll()
-        let context = Array(transcript.dropLast(new.count).suffix(20))
-        let recentClaims = claims.suffix(30).map(\.text)
+        unseen.sort { $0.at < $1.at }
+        let new = Array(unseen.prefix(options.gateBatch))
+        unseen.removeFirst(new.count)
+        let firstNew = transcript.count - unseen.count - new.count
+        let context = Array(transcript[max(0, firstNew - 20)..<max(0, firstNew)])
+        let recentClaims = settledClaims.suffix(30).map(\.text)
         let call = ClaudeCall(
             model: options.gateModel,
             systemPrompt: Gate.systemPrompt(options),
             prompt: Gate.prompt(context: context, new: new, recentClaims: recentClaims),
             schema: Gate.schema,
+            maxBudgetUSD: Self.gateCap,
             timeout: 45)
         Task {
             let result = try? await call.run()
@@ -273,11 +338,12 @@ actor Factchecker {
 
     private func gateFinished(_ result: ClaudeCall.Result?) {
         gateRunning = false
+        reservedUSD -= Self.gateCap
+        spentUSD += result?.costUSD ?? Self.gateCap
         if let result {
-            spentUSD += result.costUSD
             if result.isError { events.notice("triage call failed") }
             for found in Gate.parse(result.structured) where found.score >= options.threshold {
-                if let earlier = matcher.match(found.text, in: claims) {
+                if let earlier = matcher.match(found.text, in: settledClaims) {
                     let repeated = Claim(id: earlier.id, text: found.text, speaker: found.speaker,
                                          score: found.score, at: Date())
                     events.repeatClaim(repeated, earlier, findings[earlier.id])
@@ -298,13 +364,14 @@ actor Factchecker {
     }
 
     private func trimQueue() {
+        queue.sort { $0.score > $1.score }
+        guard !options.offline else { return }
         let now = Date()
         for claim in queue where now.timeIntervalSince(claim.at) > options.maxAge {
             events.dropped(claim, "too old")
         }
         queue.removeAll { now.timeIntervalSince($0.at) > options.maxAge }
-        queue.sort { $0.score > $1.score }
-        while queue.count > maxQueue {
+        while queue.count > options.maxQueue {
             let dropped = queue.removeLast()
             events.dropped(dropped, "backlog")
         }
@@ -313,30 +380,43 @@ actor Factchecker {
     private func startVerifications() {
         trimQueue()
         while verifying < options.parallel, !queue.isEmpty {
-            guard budgetLeft > 0 else { return warnBudget() }
+            // Each call reserves its cap up front, so parallel calls cannot overshoot.
+            let cap = min(Verifier.maxCostPerClaim, budgetLeft)
+            guard cap >= 0.05 else { return budgetExhausted() }
             let claim = queue.removeFirst()
             verifying += 1
+            inFlight.insert(claim.id)
+            reservedUSD += cap
             let options = self.options
-            let budget = budgetLeft
             let events = self.events
             Task {
-                let finding = await Verifier.check(claim, options: options, remainingBudget: budget) {
+                let finding = await Verifier.check(claim, options: options, cap: cap) {
                     events.activity(claim.id, $0)
                 }
-                self.verified(claim, finding)
+                self.verified(claim, finding, reserved: cap)
             }
         }
     }
 
-    private func verified(_ claim: Claim, _ finding: Finding) {
+    private func verified(_ claim: Claim, _ finding: Finding, reserved: Double) {
         verifying -= 1
+        inFlight.remove(claim.id)
+        reservedUSD -= reserved
         spentUSD += finding.costUSD
         findings[claim.id] = finding
         events.finding(claim, finding)
         startVerifications()
     }
 
-    private func warnBudget() {
+    /// Out of budget: say so once and account for what will now never be checked.
+    private func budgetExhausted() {
+        guard verifying == 0, !gateRunning else { return }
+        for claim in queue { events.dropped(claim, "budget") }
+        queue.removeAll()
+        if !unseen.isEmpty {
+            events.notice("\(unseen.count) line(s) left untriaged: budget used up")
+            unseen.removeAll()
+        }
         guard !budgetWarned else { return }
         budgetWarned = true
         events.notice(String(format: "budget of $%.2f used up; no more checks this session (--budget)", options.budgetUSD))

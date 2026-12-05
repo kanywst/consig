@@ -26,7 +26,7 @@ enum Evaluation {
                 next += 1
                 let claim = Claim(id: index + 1, text: cases[index].claim, speaker: .them, score: 1, at: Date())
                 group.addTask {
-                    (index, await Verifier.check(claim, options: options, remainingBudget: 0.5) { _ in })
+                    (index, await Verifier.check(claim, options: options, cap: Verifier.maxCostPerClaim) { _ in })
                 }
             }
             for _ in 0..<options.parallel { launch() }

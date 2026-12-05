@@ -7,7 +7,7 @@ enum Assistant {
     }
 
     static func ask(_ question: String, transcript: [Utterance], options: FactcheckOptions,
-                    budget: Double) async -> (String, Double) {
+                    cap: Double) async -> (String, Double) {
         let call = ClaudeCall(
             model: options.verifyModel,
             systemPrompt: """
@@ -19,13 +19,13 @@ enum Assistant {
             """,
             prompt: "Transcript:\n\(transcriptText(transcript))\n\nQuestion: \(question)",
             tools: ["WebSearch", "WebFetch"],
-            maxBudgetUSD: max(0.05, min(0.5, budget)),
+            maxBudgetUSD: cap,
             timeout: 90)
-        guard let result = try? await call.run(), !result.isError else { return ("(no answer)", 0) }
-        return (result.text, result.costUSD)
+        guard let result = try? await call.run() else { return ("(no answer)", cap) }
+        return (result.isError ? "(no answer)" : result.text, result.costUSD)
     }
 
-    static func recap(transcript: [Utterance], options: FactcheckOptions) async -> (String, Double) {
+    static func recap(transcript: [Utterance], options: FactcheckOptions, cap: Double) async -> (String, Double) {
         guard !transcript.isEmpty else { return ("(nothing said yet)", 0) }
         let call = ClaudeCall(
             model: options.gateModel,
@@ -35,8 +35,9 @@ enum Assistant {
             promises, numbers, dates or action items that were said. Keep it short.
             """,
             prompt: transcriptText(transcript),
+            maxBudgetUSD: cap,
             timeout: 60)
-        guard let result = try? await call.run(), !result.isError else { return ("(no recap)", 0) }
-        return (result.text, result.costUSD)
+        guard let result = try? await call.run() else { return ("(no recap)", cap) }
+        return (result.isError ? "(no recap)" : result.text, result.costUSD)
     }
 }

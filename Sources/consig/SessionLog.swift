@@ -4,6 +4,7 @@ import Foundation
 final class SessionLog {
     enum Kind: String, Codable {
         case utterance, claim, repeatClaim = "repeat", finding, dropped, ask, answer, recap, feedback, cost
+        case advice  // sessions recorded before the two-stage pipeline
     }
 
     struct Entry: Codable {

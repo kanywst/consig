@@ -39,6 +39,7 @@ enum History {
                 Terminal.plain("         ↺ #\(id) \(entry.verdict?.mark ?? "⋯") again: \(entry.text)")
             case .ask: Terminal.plain("         ? \(entry.text)")
             case .answer: Terminal.answer("answer", entry.text)
+            case .advice: Terminal.answer("findings", entry.text)
             case .recap: Terminal.answer("recap", entry.text)
             case .feedback: Terminal.plain("         #\(entry.claimID ?? 0) marked \(entry.text)")
             case .dropped, .cost: continue
@@ -53,7 +54,7 @@ enum History {
         var hits = 0
         for url in try SessionLog.list() {
             for entry in (try? SessionLog.read(url)) ?? []
-            where [.utterance, .claim, .finding, .answer, .recap].contains(entry.kind)
+            where [.utterance, .claim, .finding, .answer, .recap, .advice].contains(entry.kind)
                 && entry.text.localizedCaseInsensitiveContains(query) {
                 hits += 1
                 let who = entry.speaker?.label ?? entry.kind.rawValue
@@ -84,7 +85,7 @@ enum History {
                 line += " (\(entry.text))"
                 for source in entry.sources ?? [] { line += " <\(source)>" }
                 findings.append(line)
-            case .answer, .recap:
+            case .answer, .recap, .advice:
                 findings.append("- \(entry.kind.rawValue): \(entry.text.replacingOccurrences(of: "\n", with: " "))")
             default: continue
             }
