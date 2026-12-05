@@ -92,6 +92,8 @@ struct Config {
 @main
 struct Consig {
     static func main() async {
+        // A claude child that died must not take us down when we write to its stdin.
+        signal(SIGPIPE, SIG_IGN)
         do {
             let config = try Config(Array(CommandLine.arguments.dropFirst()))
             if ["listen", "permissions"].contains(config.command) {
@@ -278,8 +280,8 @@ final class Session: @unchecked Sendable {
 
     func addTranscriber(_ speaker: Speaker) async throws -> LiveTranscriber {
         let transcriber = try await LiveTranscriber(speaker: speaker, locale: config.locale)
-        try await transcriber.start { [weak self] text in
-            self?.heard(Utterance(at: Date(), speaker: speaker, text: text))
+        try await transcriber.start { [weak self] text, spokenAt in
+            self?.heard(Utterance(at: spokenAt, speaker: speaker, text: text))
         }
         transcribers.append(transcriber)
         return transcriber
@@ -346,6 +348,7 @@ final class Session: @unchecked Sendable {
         utteranceSink.finish()
         await forwarder?.value
         if let checker {
+            if await !checker.idle() { consig.log("waiting for the last checks... (Ctrl-C again to skip)") }
             let deadline = Date().addingTimeInterval(180)
             while await !checker.idle(), Date() < deadline {
                 try? await Task.sleep(for: .milliseconds(250))

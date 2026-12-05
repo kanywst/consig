@@ -11,6 +11,10 @@ final class LiveTranscriber {
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
     private var converter: AVAudioConverter?
     private var resultsTask: Task<Void, Never>?
+    /// Wall-clock time of the first buffer: the analyzer's timeline starts there,
+    /// so a result's range maps back to when the words were actually spoken.
+    private let clock = NSLock()
+    private var origin: Date?
 
     init(speaker: Speaker, locale: Locale) async throws {
         guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
@@ -35,13 +39,16 @@ final class LiveTranscriber {
         (input, continuation) = AsyncStream<AnalyzerInput>.makeStream()
     }
 
-    func start(onFinal: @escaping @Sendable (String) -> Void) async throws {
+    func start(onFinal: @escaping @Sendable (String, Date) -> Void) async throws {
         let results = transcriber.results
-        resultsTask = Task {
+        resultsTask = Task { [weak self] in
             do {
                 for try await result in results {
                     let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty { onFinal(text) }
+                    guard !text.isEmpty else { continue }
+                    let origin = self?.originDate() ?? Date()
+                    let offset = result.range.start.seconds
+                    onFinal(text, offset.isFinite ? origin.addingTimeInterval(offset) : Date())
                 }
             } catch {
                 log("transcription error: \(error)")
@@ -54,11 +61,29 @@ final class LiveTranscriber {
     /// Called from the audio thread. The buffer may be backed by memory that is
     /// only valid during the callback, so it is converted (copied) right here.
     func feed(_ buffer: AVAudioPCMBuffer) {
+        clock.lock()
+        if origin == nil { origin = Date() }
+        clock.unlock()
         guard let converted = convert(buffer) else { return }
         continuation.yield(AnalyzerInput(buffer: converted))
     }
 
+    private func originDate() -> Date? {
+        clock.lock()
+        defer { clock.unlock() }
+        return origin
+    }
+
     func finish() async {
+        // Flush what the sample-rate converter still holds (~100 ms of audio).
+        if let converter, let tail = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 8192) {
+            var error: NSError?
+            let status = converter.convert(to: tail, error: &error) { _, inputStatus in
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+            if status != .error, tail.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: tail)) }
+        }
         continuation.finish()
         do {
             try await analyzer.finalizeAndFinishThroughEndOfInput()

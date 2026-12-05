@@ -2,11 +2,13 @@ import Foundation
 
 /// Status messages go to stderr so stdout stays a clean transcript.
 func log(_ message: String) {
-    FileHandle.standardError.write(Data("\(Terminal.dim)\(message)\(Terminal.reset)\n".utf8))
+    let tint = Terminal.stderrColor
+    FileHandle.standardError.write(Data("\(tint ? "\u{1B}[2m" : "")\(message)\(tint ? "\u{1B}[0m" : "")\n".utf8))
 }
 
 enum Terminal {
     static let color = isatty(STDOUT_FILENO) == 1 && ProcessInfo.processInfo.environment["NO_COLOR"] == nil
+    static let stderrColor = isatty(STDERR_FILENO) == 1 && ProcessInfo.processInfo.environment["NO_COLOR"] == nil
     static let reset = color ? "\u{1B}[0m" : ""
     static let dim = color ? "\u{1B}[2m" : ""
     static let bold = color ? "\u{1B}[1m" : ""

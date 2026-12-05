@@ -254,7 +254,8 @@ actor Factchecker {
         guard !gateRunning, !unseen.isEmpty else { return }
         guard budgetLeft > 0 else { return warnBudget() }
         gateRunning = true
-        let new = unseen
+        // Two transcribers finalize independently; put lines back in spoken order.
+        let new = unseen.sorted { $0.at < $1.at }
         unseen.removeAll()
         let context = Array(transcript.dropLast(new.count).suffix(20))
         let recentClaims = claims.suffix(30).map(\.text)

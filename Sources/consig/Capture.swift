@@ -9,6 +9,8 @@ final class MicCapture {
         let input = engine.inputNode
         if echoCancel {
             try input.setVoiceProcessingEnabled(true)
+            // Voice processing ducks every other app by default; keep the call audible.
+            input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
         }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else { throw ConsigError("no microphone input available") }
@@ -96,9 +98,8 @@ final class SystemAudioCapture {
         if Date().timeIntervalSince(start) > 10 {
             warned = true
             log("""
-            system audio has been perfectly silent for 10s. If something is playing, the app you run consig from \
-            (Terminal, Ghostty, iTerm...) lacks permission: System Settings > Privacy & Security > \
-            Screen & System Audio Recording > System Audio Recording Only, then restart that app.
+            system audio has been perfectly silent for 10s. If something is playing, check that consig is allowed \
+            in \(Permissions.systemAudioHelp) (`consig permissions` shows the status).
             """)
         }
     }

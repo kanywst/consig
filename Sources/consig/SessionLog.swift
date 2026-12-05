@@ -44,7 +44,7 @@ final class SessionLog {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let slug = title.replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "-", options: .regularExpression)
+        let slug = title.replacingOccurrences(of: "[^\\p{L}\\p{N}._-]+", with: "-", options: .regularExpression)
         url = Self.directory.appendingPathComponent("\(formatter.string(from: Date()))-\(slug).jsonl")
         guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
         else { throw ConsigError("cannot create \(url.path)") }

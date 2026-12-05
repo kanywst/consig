@@ -9,12 +9,13 @@ import Foundation
 /// responsible process: macOS then asks for consig, using our embedded Info.plist.
 enum Responsibility {
     private static let marker = "CONSIG_DISCLAIMED"
+    nonisolated(unsafe) static var child: pid_t = 0
 
     /// Re-execs the current process disclaimed and exits with the child's status.
     /// Returns only in the child, or if disclaiming is unavailable.
     static func disclaimIfNeeded() {
         guard ProcessInfo.processInfo.environment[marker] == nil else { return }
-        typealias Disclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, Int32) -> Int32
+        typealias Disclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, CBool) -> Int32
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_spawnattrs_setdisclaim")
         else { return }
         let disclaim = unsafeBitCast(symbol, to: Disclaim.self)
@@ -22,7 +23,16 @@ enum Responsibility {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        guard disclaim(&attr, 1) == 0 else { return }
+        guard disclaim(&attr, true) == 0 else { return }
+
+        // We ignore SIGINT/SIGTERM below; the child must start with the defaults.
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        for sig in [SIGINT, SIGTERM, SIGHUP, SIGPIPE] { sigaddset(&defaults, sig) }
+        posix_spawnattr_setsigdefault(&attr, &defaults)
+        var flags: Int16 = 0
+        posix_spawnattr_getflags(&attr, &flags)
+        posix_spawnattr_setflags(&attr, flags | Int16(POSIX_SPAWN_SETSIGDEF))
 
         let path = Bundle.main.executablePath ?? CommandLine.arguments[0]
         let argv: [UnsafeMutablePointer<CChar>?] = CommandLine.arguments.map { strdup($0) } + [nil]
@@ -31,15 +41,20 @@ enum Responsibility {
         let envp: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
 
         // The child shares our process group, so the terminal's Ctrl-C reaches it
-        // directly; the parent only waits.
+        // directly; the parent ignores it and only waits. SIGTERM / SIGHUP sent to
+        // the parent alone (kill <pid>, a closed terminal) are passed on.
         signal(SIGINT, SIG_IGN)
-        signal(SIGTERM, SIG_IGN)
         var pid: pid_t = 0
         let status = posix_spawn(&pid, path, nil, &attr, argv, envp)
         guard status == 0 else {
             signal(SIGINT, SIG_DFL)
-            signal(SIGTERM, SIG_DFL)
             return
+        }
+        Responsibility.child = pid
+        for sig in [SIGTERM, SIGHUP] {
+            signal(sig) { received in
+                if Responsibility.child > 0 { kill(Responsibility.child, received) }
+            }
         }
         var result: Int32 = 0
         while waitpid(pid, &result, 0) == -1 && errno == EINTR {}
@@ -57,7 +72,7 @@ enum AudioCapturePermission {
     private static let handle = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
 
     static func status() -> Status {
-        typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int
+        typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
         guard let handle, let symbol = dlsym(handle, "TCCAccessPreflight") else { return .unknown }
         switch unsafeBitCast(symbol, to: Preflight.self)(service, nil) {
         case 0: return .authorized
