@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.kanywst.consigliere</string>
+	<key>CFBundleName</key>
+	<string>consigliere</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>consigliere transcribes what you say.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>consigliere transcribes what the other side says.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>consigliere transcribes speech on device.</string>
+</dict>
+</plist>
