@@ -4,34 +4,52 @@ import Foundation
 let usage = """
 usage:
   consig listen [options]          listen to the mic (you) and system audio (them) live
-  consig file <audio> [options]    transcribe and check a recorded file (speaker: them)
+  consig file <audio> [options]    transcribe and check a recording (speaker: them)
+  consig replay <session>          run the fact-check again on a saved session's transcript
+  consig eval [file]               score the verifier on labelled claims (default eval/claims.jsonl)
   consig permissions               show and request microphone / system audio access
-  consig sessions                  list recorded sessions
-  consig show [last|<name>]        print a session's transcript and verdicts
+  consig sessions                  list saved sessions
+  consig show [last|<name>]        print a session's transcript and findings
+  consig search <text>             search every saved session
+  consig export [last|<name>]      print a session as Markdown
+  consig prune --days <n>          delete sessions older than n days
+  consig consent                   print a recording notice to read or paste to the other side
 
 options:
   --lang <locale>        speech locale (default ja_JP)
-  --reply <language>     language for verdicts (default Japanese)
-  --model <model>        Claude model (default sonnet)
+  --reply <language>     language for findings (default Japanese)
+  --model <model>        model that verifies claims and answers questions (default sonnet)
+  --gate-model <model>   model that picks out claims (default haiku)
+  --threshold <0-1>      minimum check-worthiness to verify a claim (default 0.5)
+  --parallel <n>         claims verified at once (default 2)
+  --budget <usd>         stop checking once a session has cost this much (default 3)
   --context <file>       background notes for this session (agenda, résumé, film title...)
-  --batch <seconds>      how long to collect lines before asking Claude (default 6)
   --title <name>         session name used in the log file name
+  --retain-days <n>      on start, delete sessions older than n days
   --no-mic               do not capture the microphone
   --no-system            do not capture system audio
-  --aec                  enable voice processing (echo cancellation) on the mic
-  --no-advice            transcribe only, do not ask Claude
+  --aec                  voice processing (echo cancellation) on the mic
+  --no-check             transcribe only, do not ask Claude
+
+while listening, type a line and press Enter:
+  ? <question>           ask about the last 5 minutes (searches the web if needed)
+  recap [minutes]        recap the last few minutes (default 5)
+  wrong <id> / right <id>  mark a finding, kept in the session log
+  cost                   money spent so far this session
 """
 
 struct Config {
     var command = ""
     var positional: [String] = []
     var locale = Locale(identifier: "ja_JP")
-    var advisor = Advisor.Options()
-    var title = "session"
+    var factcheck = FactcheckOptions()
+    var title: String?
     var mic = true
     var system = true
     var echoCancel = false
-    var advice = true
+    var check = true
+    var retainDays: Int?
+    var days: Int?
 
     init(_ args: [String]) throws {
         var it = args.makeIterator()
@@ -39,22 +57,29 @@ struct Config {
             guard let v = it.next() else { throw ConsigError("\(flag) needs a value") }
             return v
         }
+        func number(_ flag: String) throws -> Double {
+            guard let n = Double(try value(flag)), n >= 0 else { throw ConsigError("\(flag) needs a number") }
+            return n
+        }
         while let arg = it.next() {
             switch arg {
             case "--lang": locale = Locale(identifier: try value(arg))
-            case "--reply": advisor.replyLanguage = try value(arg)
-            case "--model": advisor.model = try value(arg)
+            case "--reply": factcheck.replyLanguage = try value(arg)
+            case "--model": factcheck.verifyModel = try value(arg)
+            case "--gate-model": factcheck.gateModel = try value(arg)
+            case "--threshold": factcheck.threshold = min(1, try number(arg))
+            case "--parallel": factcheck.parallel = max(1, Int(try number(arg)))
+            case "--budget": factcheck.budgetUSD = try number(arg)
             case "--context":
                 let path = try value(arg)
-                advisor.context = try String(contentsOfFile: path, encoding: .utf8)
-            case "--batch":
-                guard let s = TimeInterval(try value(arg)), s > 0 else { throw ConsigError("--batch needs seconds") }
-                advisor.batchSeconds = s
+                factcheck.context = try String(contentsOfFile: path, encoding: .utf8)
             case "--title": title = try value(arg)
+            case "--retain-days": retainDays = Int(try number(arg))
+            case "--days": days = Int(try number(arg))
             case "--no-mic": mic = false
             case "--no-system": system = false
             case "--aec": echoCancel = true
-            case "--no-advice": advice = false
+            case "--no-check": check = false
             case "-h", "--help": command = "help"
             default:
                 if arg.hasPrefix("--") { throw ConsigError("unknown option \(arg)") }
@@ -73,11 +98,19 @@ struct Consig {
                 Responsibility.disclaimIfNeeded()
             }
             switch config.command {
-            case "permissions": try await permissions()
             case "listen": try await listen(config)
             case "file": try await file(config)
-            case "sessions": try sessions()
-            case "show": try show(config)
+            case "replay": try await replay(config)
+            case "eval": try await Evaluation.run(config)
+            case "permissions": await permissions()
+            case "sessions": try History.sessions()
+            case "show": try History.show(config.positional.first ?? "last")
+            case "search": try History.search(config.positional.joined(separator: " "))
+            case "export": try History.export(config.positional.first ?? "last")
+            case "prune":
+                guard let days = config.days else { throw ConsigError("prune needs --days <n>") }
+                try History.prune(olderThanDays: days)
+            case "consent": print(History.consentNotice)
             default:
                 print(usage)
                 exit(config.command == "help" ? 0 : 2)
@@ -92,40 +125,50 @@ struct Consig {
 
     static func listen(_ config: Config) async throws {
         guard config.mic || config.system else { throw ConsigError("nothing to listen to") }
+        if let days = config.retainDays { try History.prune(olderThanDays: days) }
         if config.mic { try await Permissions.ensureMicrophone() }
         if config.system { try await Permissions.ensureSystemAudio() }
-        let pipeline = try await Pipeline(config: config)
+
+        let session = try await Session(config: config, title: config.title ?? "session")
         var mic: MicCapture?
         var system: SystemAudioCapture?
-
-        if config.mic {
-            let transcriber = try await pipeline.addTranscriber(.me)
-            let capture = MicCapture()
-            try capture.start(echoCancel: config.echoCancel) { transcriber.feed($0) }
-            mic = capture
+        do {
+            if config.mic {
+                let transcriber = try await session.addTranscriber(.me)
+                let capture = MicCapture()
+                try capture.start(echoCancel: config.echoCancel) { transcriber.feed($0) }
+                mic = capture
+            }
+            if config.system {
+                let transcriber = try await session.addTranscriber(.them)
+                let capture = SystemAudioCapture()
+                try capture.start { transcriber.feed($0) }
+                system = capture
+            }
+        } catch {
+            mic?.stop()
+            system?.stop()
+            await session.finish()
+            throw error
         }
-        if config.system {
-            let transcriber = try await pipeline.addTranscriber(.them)
-            let capture = SystemAudioCapture()
-            try capture.start { transcriber.feed($0) }
-            system = capture
-        }
-        log("listening (\(config.locale.identifier)). Ctrl-C to stop. log: \(pipeline.log.url.path)")
+        log("listening (\(config.locale.identifier)). Type ? <question> / recap / cost, Ctrl-C to stop.")
+        log("recording? tell the other side; `consig consent` prints a notice.")
+        let commands = Task { await session.readCommands() }
 
         await waitForInterrupt()
-        log("stopping...")
+        log("stopping... (Ctrl-C again to quit now)")
+        commands.cancel()
         mic?.stop()
         system?.stop()
-        await pipeline.finish()
+        await session.finish()
     }
 
     static func file(_ config: Config) async throws {
         guard let path = config.positional.first else { throw ConsigError("file needs an audio path") }
         let audio = try AVAudioFile(forReading: URL(fileURLWithPath: path))
-        var config = config
-        if config.title == "session" { config.title = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent }
-        let pipeline = try await Pipeline(config: config)
-        let transcriber = try await pipeline.addTranscriber(.them)
+        let title = config.title ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        let session = try await Session(config: config, title: title)
+        let transcriber = try await session.addTranscriber(.them)
         let format = audio.processingFormat
         while audio.framePosition < audio.length {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16384) else { break }
@@ -133,36 +176,29 @@ struct Consig {
             if buffer.frameLength == 0 { break }
             transcriber.feed(buffer)
         }
-        await pipeline.finish()
+        await session.finish()
     }
 
-    static func permissions() async throws {
+    static func replay(_ config: Config) async throws {
+        guard let key = config.positional.first else { throw ConsigError("replay needs a session") }
+        let source = try SessionLog.find(key)
+        let utterances = try SessionLog.read(source).compactMap { entry -> Utterance? in
+            guard entry.kind == .utterance, let speaker = entry.speaker else { return nil }
+            return Utterance(at: entry.at, speaker: speaker, text: entry.text)
+        }
+        let title = config.title ?? "replay-" + source.deletingPathExtension().lastPathComponent
+        let session = try await Session(config: config, title: title)
+        for utterance in utterances {
+            // Re-stamp with now so the stale-claim cutoff measures processing time.
+            session.heard(Utterance(at: Date(), speaker: utterance.speaker, text: utterance.text))
+        }
+        await session.finish()
+    }
+
+    static func permissions() async {
         try? await Permissions.ensureMicrophone()
         try? await Permissions.ensureSystemAudio()
         Permissions.report()
-    }
-
-    static func sessions() throws {
-        for url in try SessionLog.list() {
-            let entries = (try? SessionLog.read(url)) ?? []
-            let lines = entries.filter { $0.kind == "utterance" }.count
-            let verdicts = entries.filter { $0.kind == "advice" }.count
-            print("\(url.deletingPathExtension().lastPathComponent)  \(lines) lines, \(verdicts) verdicts")
-        }
-    }
-
-    static func show(_ config: Config) throws {
-        let all = try SessionLog.list()
-        let key = config.positional.first ?? "last"
-        let url = key == "last" ? all.last : all.first { $0.lastPathComponent.contains(key) }
-        guard let url else { throw ConsigError("no session matching \(key)") }
-        for entry in try SessionLog.read(url) {
-            if let speaker = entry.speaker {
-                Terminal.utterance(Utterance(at: entry.at, speaker: speaker, text: entry.text))
-            } else {
-                Terminal.advice(entry.text, at: entry.at)
-            }
-        }
     }
 
     static func waitForInterrupt() async {
@@ -174,7 +210,7 @@ struct Consig {
             for sig in [SIGINT, SIGTERM] {
                 let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
                 source.setEventHandler {
-                    guard !resumed else { exit(130) }  // second Ctrl-C quits immediately
+                    guard !resumed else { exit(130) }
                     resumed = true
                     continuation.resume()
                 }
@@ -190,51 +226,133 @@ enum Signals {
     nonisolated(unsafe) static var keep: [DispatchSourceSignal] = []
 }
 
-/// Wires transcribers -> terminal + session log + Claude.
-final class Pipeline {
+/// One run: transcribers -> terminal + session log + fact-checker.
+final class Session: @unchecked Sendable {
     let config: Config
     let log: SessionLog
-    private let advisor: Advisor?
+    private let checker: Factchecker?
     private var transcribers: [LiveTranscriber] = []
-    private var tasks: [Task<Void, Never>] = []
+    private let utterances: AsyncStream<Utterance>
+    private let utteranceSink: AsyncStream<Utterance>.Continuation
+    private var forwarder: Task<Void, Never>?
 
-    init(config: Config) async throws {
+    init(config: Config, title: String) async throws {
         self.config = config
-        log = try SessionLog(title: config.title)
-        if config.advice {
-            let advisor = Advisor(options: config.advisor)
-            let log = self.log
-            advisor.onAdvice = { text in
-                Terminal.advice(text, at: Date())
-                log.recordAdvice(text)
-            }
-            advisor.onActivity = { Terminal.activity($0) }
-            try advisor.start()
-            self.advisor = advisor
+        let log = try SessionLog(title: title)
+        self.log = log
+        (utterances, utteranceSink) = AsyncStream<Utterance>.makeStream()
+        if config.check {
+            checker = Factchecker(options: config.factcheck, events: .init(
+                claim: { claim in
+                    Terminal.claim(claim)
+                    log.write(.init(at: claim.at, kind: .claim, text: claim.text, speaker: claim.speaker,
+                                    claimID: claim.id, score: claim.score))
+                },
+                repeatClaim: { claim, earlier, finding in
+                    Terminal.repeated(claim, earlier: earlier, finding: finding)
+                    log.write(.init(at: claim.at, kind: .repeatClaim, text: claim.text, speaker: claim.speaker,
+                                    claimID: earlier.id, verdict: finding?.verdict))
+                },
+                finding: { claim, finding in
+                    Terminal.finding(claim, finding)
+                    log.write(.init(at: Date(), kind: .finding, text: finding.summary, claimID: claim.id,
+                                    verdict: finding.verdict, correction: finding.correction,
+                                    sources: finding.sources, costUSD: finding.costUSD))
+                },
+                activity: { id, text in Terminal.activity(id, text) },
+                dropped: { claim, reason in
+                    Terminal.dropped(claim, reason: reason)
+                    log.write(.init(at: Date(), kind: .dropped, text: reason, claimID: claim.id))
+                },
+                notice: { consig.log($0) }))
         } else {
-            advisor = nil
+            checker = nil
+        }
+        // A single consumer keeps utterances in the order they were heard.
+        let checker = self.checker
+        let stream = utterances
+        forwarder = Task {
+            for await utterance in stream { await checker?.add(utterance) }
         }
     }
 
     func addTranscriber(_ speaker: Speaker) async throws -> LiveTranscriber {
         let transcriber = try await LiveTranscriber(speaker: speaker, locale: config.locale)
-        let log = self.log
-        let advisor = self.advisor
-        try await transcriber.start { text in
-            let utterance = Utterance(at: Date(), speaker: speaker, text: text)
-            Terminal.utterance(utterance)
-            log.record(utterance)
-            advisor?.submit(utterance)
+        try await transcriber.start { [weak self] text in
+            self?.heard(Utterance(at: Date(), speaker: speaker, text: text))
         }
         transcribers.append(transcriber)
         return transcriber
     }
 
+    func heard(_ utterance: Utterance) {
+        Terminal.utterance(utterance)
+        log.record(utterance)
+        utteranceSink.yield(utterance)
+    }
+
+    func readCommands() async {
+        do {
+            for try await line in FileHandle.standardInput.bytes.lines {
+                await command(line.trimmingCharacters(in: .whitespaces))
+            }
+        } catch {}
+    }
+
+    private func command(_ line: String) async {
+        guard !line.isEmpty, let checker else { return }
+        let words = line.split(separator: " ", maxSplits: 1).map(String.init)
+        switch words[0].lowercased() {
+        case "?", "ask":
+            guard words.count > 1 else { return Terminal.plain("usage: ? <question>") }
+            await ask(words[1], checker: checker)
+        case _ where line.hasPrefix("?"):
+            await ask(String(line.dropFirst()).trimmingCharacters(in: .whitespaces), checker: checker)
+        case "recap":
+            let minutes = words.count > 1 ? Double(words[1]) ?? 5 : 5
+            let transcript = await checker.recent(seconds: minutes * 60)
+            Terminal.plain("\(Terminal.dim)recapping the last \(Int(minutes)) min...\(Terminal.reset)")
+            let (text, cost) = await Assistant.recap(transcript: transcript, options: config.factcheck)
+            await checker.addCost(cost)
+            Terminal.answer("recap", text)
+            log.write(.init(at: Date(), kind: .recap, text: text, costUSD: cost))
+        case "wrong", "right":
+            guard words.count > 1, let id = Int(words[1].trimmingCharacters(in: CharacterSet(charactersIn: "#"))),
+                  await checker.claim(id) != nil
+            else { return Terminal.plain("usage: \(words[0]) <finding id>") }
+            log.write(.init(at: Date(), kind: .feedback, text: words[0].lowercased(), claimID: id))
+            Terminal.plain("\(Terminal.dim)#\(id) marked \(words[0].lowercased())\(Terminal.reset)")
+        case "cost":
+            let spent = await checker.spentUSD
+            Terminal.plain(String(format: "spent $%.3f of $%.2f", spent, config.factcheck.budgetUSD))
+        default:
+            Terminal.plain("commands: ? <question> · recap [min] · wrong <id> · right <id> · cost")
+        }
+    }
+
+    private func ask(_ question: String, checker: Factchecker) async {
+        let transcript = await checker.recent(seconds: 300)
+        log.write(.init(at: Date(), kind: .ask, text: question))
+        Terminal.plain("\(Terminal.dim)asking: \(question)\(Terminal.reset)")
+        let (answer, cost) = await Assistant.ask(question, transcript: transcript, options: config.factcheck,
+                                                 budget: await checker.budgetLeft)
+        await checker.addCost(cost)
+        Terminal.answer("answer", answer)
+        log.write(.init(at: Date(), kind: .answer, text: answer, costUSD: cost))
+    }
+
     func finish() async {
         for transcriber in transcribers { await transcriber.finish() }
-        if let advisor {
-            await advisor.drain()
-            advisor.stop()
+        utteranceSink.finish()
+        await forwarder?.value
+        if let checker {
+            let deadline = Date().addingTimeInterval(180)
+            while await !checker.idle(), Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            let spent = await checker.spentUSD
+            log.write(.init(at: Date(), kind: .cost, text: "session total", costUSD: spent))
+            consig.log(String(format: "cost $%.3f", spent))
         }
         log.close()
         consig.log("saved \(log.url.path)")
