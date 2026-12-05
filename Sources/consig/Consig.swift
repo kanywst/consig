@@ -5,6 +5,7 @@ let usage = """
 usage:
   consig listen [options]          listen to the mic (you) and system audio (them) live
   consig file <audio> [options]    transcribe and check a recorded file (speaker: them)
+  consig permissions               show and request microphone / system audio access
   consig sessions                  list recorded sessions
   consig show [last|<name>]        print a session's transcript and verdicts
 
@@ -68,7 +69,11 @@ struct Consig {
     static func main() async {
         do {
             let config = try Config(Array(CommandLine.arguments.dropFirst()))
+            if ["listen", "permissions"].contains(config.command) {
+                Responsibility.disclaimIfNeeded()
+            }
             switch config.command {
+            case "permissions": try await permissions()
             case "listen": try await listen(config)
             case "file": try await file(config)
             case "sessions": try sessions()
@@ -87,6 +92,8 @@ struct Consig {
 
     static func listen(_ config: Config) async throws {
         guard config.mic || config.system else { throw ConsigError("nothing to listen to") }
+        if config.mic { try await Permissions.ensureMicrophone() }
+        if config.system { try await Permissions.ensureSystemAudio() }
         let pipeline = try await Pipeline(config: config)
         var mic: MicCapture?
         var system: SystemAudioCapture?
@@ -127,6 +134,12 @@ struct Consig {
             transcriber.feed(buffer)
         }
         await pipeline.finish()
+    }
+
+    static func permissions() async throws {
+        try? await Permissions.ensureMicrophone()
+        try? await Permissions.ensureSystemAudio()
+        Permissions.report()
     }
 
     static func sessions() throws {
