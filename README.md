@@ -122,6 +122,7 @@ Options:
 | `--budget <usd>` | `3` | Stop checking once the session has cost this much |
 | `--context <file>` | none | Background notes for the session |
 | `--terms <file>` | none | Words the recognizer gets wrong: `term` or `wrong -> right`, one per line |
+| `--engine <name>` | `speech` | `dictation` switches to the older dictation model, which also takes the `--terms` words as hints. Experimental: on our test recordings it dropped punctuation and whole words, and the hints changed nothing |
 | `--title <name>` | `session` | Name used in the session file |
 | `--retain-days <n>` | none | On start, delete sessions older than n days |
 | `--mic <name or uid>` | default input | Microphone to use (`consig devices`) |

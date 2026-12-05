@@ -30,6 +30,7 @@ options:
   --budget <usd>         stop checking once a session has cost this much (default 3)
   --context <file>       background notes for this session (agenda, résumé, film title...)
   --terms <file>         words the recognizer gets wrong: "term" or "wrong -> right" per line
+  --engine <name>        speech (default) or dictation (older model; uses --terms as hints)
   --title <name>         session name used in the log file name
   --retain-days <n>      on start, delete sessions older than n days
   --mic <name|uid>       microphone to use instead of the default (`consig devices`)
@@ -55,6 +56,7 @@ struct Config {
     var themLocale: Locale?
     var factcheck = FactcheckOptions()
     var vocabulary = Vocabulary()
+    var engine = SpeechEngine.speech
     var title: String?
     var mic = true
     var system = true
@@ -96,6 +98,10 @@ struct Config {
             case "--terms":
                 vocabulary = try Vocabulary(file: try value(arg))
                 factcheck.terms = vocabulary.terms
+            case "--engine":
+                let name = try value(arg)
+                guard let chosen = SpeechEngine(rawValue: name) else { throw ConsigError("--engine is speech or dictation") }
+                engine = chosen
             case "--title": title = try value(arg)
             case "--retain-days": retainDays = try number(arg)
             case "--days": days = try number(arg)
@@ -408,7 +414,8 @@ final class Session: @unchecked Sendable {
     func addTranscriber(_ speaker: Speaker) async throws -> LiveTranscriber {
         let locale = speaker == .them ? (config.themLocale ?? config.locale) : config.locale
         let transcriber = try await LiveTranscriber(speaker: speaker, locale: locale,
-                                                    partials: Terminal.showsPartials && !config.factcheck.offline)
+                                                    partials: Terminal.showsPartials && !config.factcheck.offline,
+                                                    engine: config.engine, contextualStrings: config.vocabulary.terms)
         try await transcriber.start(onFinal: { [weak self] text, spokenAt in
             self?.heard(Utterance(at: spokenAt, speaker: speaker, text: text))
         }, onPartial: { text in

@@ -1,11 +1,27 @@
 import AVFoundation
 import Speech
 
+/// Which on-device recognizer to use. SpeechTranscriber is built for long
+/// conversational speech; DictationTranscriber is the older dictation model,
+/// the only one that takes contextual strings (names and jargon from --terms).
+enum SpeechEngine: String {
+    case speech, dictation
+}
+
+/// A result, whichever engine produced it.
+struct RecognizedText: Sendable {
+    let text: String
+    let start: CMTime
+    let isFinal: Bool
+}
+
 /// On-device streaming transcription for one audio source (one speaker).
 final class LiveTranscriber {
     let speaker: Speaker
-    private let transcriber: SpeechTranscriber
+    private let module: any SpeechModule
+    private let results: AsyncThrowingStream<RecognizedText, Error>
     private let analyzer: SpeechAnalyzer
+    private let context: [String]
     private let targetFormat: AVAudioFormat
     private let input: AsyncStream<AnalyzerInput>
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
@@ -25,65 +41,106 @@ final class LiveTranscriber {
     /// Converted buffers not yet taken by the analyzer (file mode backpressure).
     private var pending = 0
 
-    init(speaker: Speaker, locale: Locale, partials: Bool = false) async throws {
+    init(speaker: Speaker, locale: Locale, partials: Bool = false, engine: SpeechEngine = .speech,
+         contextualStrings: [String] = []) async throws {
         // supportedLocale(equivalentTo:) can echo back a tag it does not support,
         // so check it against the real list.
-        let available = await SpeechTranscriber.supportedLocales
-        guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale),
-              available.contains(where: { $0.identifier(.bcp47) == supported.identifier(.bcp47) })
-        else {
+        let available: [Locale]
+        let supported: Locale?
+        switch engine {
+        case .speech:
+            available = await SpeechTranscriber.supportedLocales
+            supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
+        case .dictation:
+            available = await DictationTranscriber.supportedLocales
+            supported = await DictationTranscriber.supportedLocale(equivalentTo: locale)
+        }
+        guard let supported, available.contains(where: { $0.identifier(.bcp47) == supported.identifier(.bcp47) }) else {
             let list = available.map(\.identifier).sorted().joined(separator: ", ")
             throw ConsigError("on-device transcription does not support \(locale.identifier). Supported: \(list)")
         }
         self.speaker = speaker
-        transcriber = SpeechTranscriber(
-            locale: supported,
-            transcriptionOptions: [],
-            reportingOptions: partials ? [.volatileResults] : [],
-            attributeOptions: [])
-        if await AssetInventory.status(forModules: [transcriber]) != .installed,
-           let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+        switch engine {
+        case .speech:
+            let transcriber = SpeechTranscriber(
+                locale: supported, transcriptionOptions: [],
+                reportingOptions: partials ? [.volatileResults] : [], attributeOptions: [])
+            module = transcriber
+            results = Self.adapt(transcriber.results) { RecognizedText(text: String($0.text.characters), start: $0.range.start, isFinal: $0.isFinal) }
+        case .dictation:
+            let transcriber = DictationTranscriber(
+                locale: supported, contentHints: [], transcriptionOptions: [],
+                reportingOptions: partials ? [.volatileResults] : [], attributeOptions: [])
+            module = transcriber
+            results = Self.adapt(transcriber.results) { RecognizedText(text: String($0.text.characters), start: $0.range.start, isFinal: $0.isFinal) }
+        }
+        // Only DictationTranscriber reads contextual strings; Apple suggests at most ~100 short phrases.
+        context = engine == .dictation ? Array(contextualStrings.prefix(100)) : []
+        if await AssetInventory.status(forModules: [module]) != .installed,
+           let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
             log("downloading speech model for \(supported.identifier)...")
             try await request.downloadAndInstall()
             // downloadAndInstall can return once the download is only queued.
             var waited = 0
-            while waited < 600, await AssetInventory.status(forModules: [transcriber]) != .installed {
+            while waited < 600, await AssetInventory.status(forModules: [module]) != .installed {
                 try await Task.sleep(for: .milliseconds(500))
                 waited += 1
             }
-            guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
+            guard await AssetInventory.status(forModules: [module]) == .installed else {
                 throw ConsigError("speech model for \(supported.identifier) did not finish installing")
             }
         }
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+        // Reserved locales are not reclaimed by the system while space is low.
+        _ = try? await AssetInventory.reserve(locale: supported)
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
             throw ConsigError("no audio format available for the speech model")
         }
         targetFormat = format
         // Keep the model loaded between the two sources and across restarts.
-        analyzer = SpeechAnalyzer(modules: [transcriber],
+        analyzer = SpeechAnalyzer(modules: [module],
                                   options: .init(priority: .userInitiated, modelRetention: .processLifetime))
         (input, continuation) = AsyncStream<AnalyzerInput>.makeStream()
     }
 
+    private static func adapt<S: AsyncSequence & Sendable>(_ sequence: S, _ transform: @escaping @Sendable (S.Element) -> RecognizedText)
+        -> AsyncThrowingStream<RecognizedText, Error> where S.Element: Sendable {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await element in sequence { continuation.yield(transform(element)) }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
     func start(onFinal: @escaping @Sendable (String, Date) -> Void,
                onPartial: (@Sendable (String) -> Void)? = nil) async throws {
-        let results = transcriber.results
+        let results = self.results
         resultsTask = Task { [weak self] in
             do {
                 for try await result in results {
-                    let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard result.isFinal else {
                         if !text.isEmpty { onPartial?(text) }
                         continue
                     }
                     guard !text.isEmpty else { continue }
                     let origin = self?.originDate() ?? Date()
-                    let offset = result.range.start.seconds
+                    let offset = result.start.seconds
                     onFinal(text, offset.isFinite ? origin.addingTimeInterval(offset) : Date())
                 }
             } catch {
                 log("transcription error: \(error)")
             }
+        }
+        if !context.isEmpty {
+            let analysis = AnalysisContext()
+            analysis.contextualStrings[.general] = context
+            try await analyzer.setContext(analysis)
         }
         try await analyzer.prepareToAnalyze(in: targetFormat)
         let counter = PendingCounter { [weak self] in self?.taken() }
