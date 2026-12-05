@@ -17,8 +17,14 @@ final class LiveTranscriber {
     private var origin: Date?
 
     init(speaker: Speaker, locale: Locale) async throws {
-        guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
-            throw ConsigError("on-device transcription does not support \(locale.identifier)")
+        // supportedLocale(equivalentTo:) can echo back a tag it does not support,
+        // so check it against the real list.
+        let available = await SpeechTranscriber.supportedLocales
+        guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale),
+              available.contains(where: { $0.identifier(.bcp47) == supported.identifier(.bcp47) })
+        else {
+            let list = available.map(\.identifier).sorted().joined(separator: ", ")
+            throw ConsigError("on-device transcription does not support \(locale.identifier). Supported: \(list)")
         }
         self.speaker = speaker
         transcriber = SpeechTranscriber(
@@ -30,6 +36,13 @@ final class LiveTranscriber {
            let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
             log("downloading speech model for \(supported.identifier)...")
             try await request.downloadAndInstall()
+            // downloadAndInstall can return once the download is only queued.
+            for _ in 0..<600 where await AssetInventory.status(forModules: [transcriber]) != .installed {
+                try await Task.sleep(for: .milliseconds(500))
+            }
+            guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
+                throw ConsigError("speech model for \(supported.identifier) did not finish installing")
+            }
         }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
             throw ConsigError("no audio format available for the speech model")

@@ -11,10 +11,19 @@ enum Responsibility {
     private static let marker = "CONSIG_DISCLAIMED"
     nonisolated(unsafe) static var child: pid_t = 0
 
+    /// Already responsible for ourselves (started by launchd, Finder, or a
+    /// disclaiming parent): nothing to do.
+    private static func isOwnResponsibleProcess() -> Bool {
+        typealias Responsible = @convention(c) (pid_t) -> pid_t
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid")
+        else { return false }
+        return unsafeBitCast(symbol, to: Responsible.self)(getpid()) == getpid()
+    }
+
     /// Re-execs the current process disclaimed and exits with the child's status.
     /// Returns only in the child, or if disclaiming is unavailable.
     static func disclaimIfNeeded() {
-        guard ProcessInfo.processInfo.environment[marker] == nil else { return }
+        guard ProcessInfo.processInfo.environment[marker] == nil, !isOwnResponsibleProcess() else { return }
         typealias Disclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, CBool) -> Int32
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_spawnattrs_setdisclaim")
         else { return }
@@ -66,7 +75,7 @@ enum Responsibility {
 /// System audio recording permission (TCC service kTCCServiceAudioCapture).
 /// There is no public API for it; this is the TCC SPI that AudioCap and others use.
 enum AudioCapturePermission {
-    enum Status { case authorized, denied, unknown }
+    enum Status { case authorized, denied, notDetermined, unknown }
 
     private static let service = "kTCCServiceAudioCapture" as CFString
     private static let handle = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
@@ -77,6 +86,7 @@ enum AudioCapturePermission {
         switch unsafeBitCast(symbol, to: Preflight.self)(service, nil) {
         case 0: return .authorized
         case 1: return .denied
+        case 2: return .notDetermined
         default: return .unknown
         }
     }
@@ -85,8 +95,17 @@ enum AudioCapturePermission {
         typealias Request = @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (Bool) -> Void) -> Void
         guard let handle, let symbol = dlsym(handle, "TCCAccessRequest") else { return false }
         let request = unsafeBitCast(symbol, to: Request.self)
+        // Private API: do not trust it to call back exactly once.
+        let once = NSLock()
+        nonisolated(unsafe) var resumed = false
         return await withCheckedContinuation { continuation in
-            request(service, nil) { continuation.resume(returning: $0) }
+            request(service, nil) { granted in
+                once.lock()
+                defer { once.unlock() }
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: granted)
+            }
         }
     }
 }
@@ -111,7 +130,7 @@ enum Permissions {
         case .authorized: return
         case .denied:
             throw ConsigError("system audio recording denied. Allow consig in \(systemAudioHelp), or run with --no-system")
-        case .unknown:
+        case .notDetermined, .unknown:
             log("asking for system audio recording access...")
             if await AudioCapturePermission.request() { return }
             throw ConsigError("system audio recording not granted. Allow consig in \(systemAudioHelp), or run with --no-system")
@@ -129,7 +148,8 @@ enum Permissions {
         switch AudioCapturePermission.status() {
         case .authorized: system = "granted"
         case .denied: system = "denied (\(systemAudioHelp))"
-        case .unknown: system = "not asked yet"
+        case .notDetermined: system = "not asked yet"
+        case .unknown: system = "unknown"
         }
         print("microphone:   \(mic)")
         print("system audio: \(system)")
