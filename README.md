@@ -1,5 +1,7 @@
 # consig
 
+<img src="assets/logo.png" alt="consig logo: a sphinx on a terminal pedestal, its wing made of cyan and yellow transcript lines ending in a check mark" width="160">
+
 An advisor that listens to your calls, meetings and videos, and fact-checks what is said while it is being said.
 
 consig hears your microphone (you) and the Mac's system audio (the other side) as two separate streams and transcribes both on device with Apple's SpeechAnalyzer. A cheap [Claude Code](https://docs.claude.com/en/docs/claude-code) call picks the check-worthy claims out of each new stretch of speech; each claim is then verified on its own by a second call that searches the web. Verdicts appear next to the transcript, and every session is saved, so you also get a searchable history of your calls.
