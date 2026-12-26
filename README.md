@@ -1,5 +1,8 @@
 # consig
 
+> [!NOTE]
+> consig is archived and no longer maintained (2026-12-27). v0.1.0 is the last release. It depends on macOS's SpeechAnalyzer and on the Claude Code CLI, so an update to either can break it.
+
 <img src="assets/logo.png" alt="consig logo: a sphinx on a terminal pedestal, its wing made of cyan and yellow transcript lines ending in a check mark" width="160">
 
 An advisor that listens to your calls, meetings and videos, and fact-checks what is said while it is being said.
